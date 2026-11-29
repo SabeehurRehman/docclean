@@ -14,27 +14,76 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: pip install -r requirements.txt pyinstaller
-      - name: Build DocClean.exe
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name DocClean --icon icon.ico --add-data "icon.ico;." --add-data "models/u2netp.onnx;models" app.py
-      - name: Self-test the built .exe on Windows
+      - name: Work out version
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath "dist\DocClean.exe" -ArgumentList "--selftest","selftest-out" -Wait -PassThru
-          Get-Content selftest-out\selftest.log
-          if ($p.ExitCode -ne 0) { throw "Self-test failed with exit code $($p.ExitCode)" }
-          Get-ChildItem selftest-out, dist
+          $v = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "0.0.0-dev" }
+          "APP_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Version $v"
+
+      # Fast-starting folder build (goes into the installer)
+      - name: Build app folder
+        run: pyinstaller --noconfirm --clean --windowed --name DocClean --icon icon.ico --add-data "icon.ico;." --add-data "icon.png;." --add-data "models/u2netp.onnx;models" app.py
+      - name: Self-test app folder
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\DocClean\DocClean.exe" -ArgumentList "--selftest","selftest-folder" -Wait -PassThru
+          Get-Content selftest-folder\selftest.log
+          if ($p.ExitCode -ne 0) { throw "Folder build self-test failed" }
+
+      # Portable single-file build
+      - name: Build portable exe
+        run: pyinstaller --noconfirm --onefile --windowed --name DocClean --distpath dist-portable --workpath build-portable --icon icon.ico --add-data "icon.ico;." --add-data "icon.png;." --add-data "models/u2netp.onnx;models" app.py
+      - name: Self-test portable exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist-portable\DocClean.exe" -ArgumentList "--selftest","selftest-portable" -Wait -PassThru
+          Get-Content selftest-portable\selftest.log
+          if ($p.ExitCode -ne 0) { throw "Portable self-test failed" }
+
+      # Installer
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc "/DMyAppVersion=$env:APP_VERSION" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+      - name: Install silently, then self-test the installed app
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "installer-out\DocClean-Setup.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer exited with $($p.ExitCode)" }
+          $exe = "$env:LOCALAPPDATA\Programs\DocClean\DocClean.exe"
+          if (-not (Test-Path $exe)) { throw "Installed app not found at $exe" }
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest","selftest-installed" -Wait -PassThru
+          Write-Host "Installed app self-test took $($sw.Elapsed.TotalSeconds) s"
+          Get-Content selftest-installed\selftest.log
+          if ($p.ExitCode -ne 0) { throw "Installed app self-test failed" }
+          $u = "$env:LOCALAPPDATA\Programs\DocClean\unins000.exe"
+          $p = Start-Process -FilePath $u -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          Start-Sleep -Seconds 3
+          if (Test-Path $exe) { throw "Uninstall left the app behind" } else { Write-Host "Uninstall OK" }
+          Get-ChildItem installer-out, dist-portable | Format-Table Name, Length
+
       - uses: actions/upload-artifact@v4
         with:
           name: DocClean-windows
-          path: dist/DocClean.exe
+          path: |
+            installer-out/DocClean-Setup.exe
+            dist-portable/DocClean.exe
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: selftest-output
-          path: selftest-out/
+          path: |
+            selftest-folder/
+            selftest-portable/
+            selftest-installed/
 
   release:
-    # Publishes DocClean.exe as a public download when a version tag (v1.0.0, ...) is pushed.
+    # Publishes the installer + portable exe when a version tag (v1.1.0, ...) is pushed.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
@@ -44,13 +93,25 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: DocClean-windows
+          path: out
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" DocClean.exe \
-            --repo "${{ github.repository }}" \
-            --title "DocClean ${{ github.ref_name }}" \
-            --notes "**Download:** DocClean.exe below (Windows 10/11, 64-bit). No installation needed – just double-click it.
+          cat > notes.md <<'NOTES'
+          ## Download
+          - **DocClean-Setup.exe** – recommended. Installs DocClean with a Start-menu shortcut (optional desktop icon) and an uninstaller. No admin rights needed. Starts quickly.
+          - **DocClean.exe** – portable single file, no installation. Starts a little slower (unpacks itself on each launch).
 
-          First launch: if Windows shows *Windows protected your PC*, click **More info → Run anyway** (the app is not code-signed). The first start takes a few seconds."
+          Windows 10/11, 64-bit. If Windows shows *"Windows protected your PC"*, click **More info → Run anyway** (the app is not code-signed yet).
+
+          ## What's new in 1.1
+          - Brand-new look with light and dark themes (follows your Windows setting)
+          - Welcome screen with drag & drop
+          - Before / after slider to compare the original photo with the result
+          - ID card sheet: front and back of a card on one printable A4 page (real size or 2×)
+          - Installer with Start-menu shortcut and much faster start-up
+          - Remembers your style, sharpness, last folder and window size
+          NOTES
+          gh release create "${{ github.ref_name }}" out/installer-out/DocClean-Setup.exe out/dist-portable/DocClean.exe \
+            --repo "${{ github.repository }}" --title "DocClean ${{ github.ref_name }}" --notes-file notes.md

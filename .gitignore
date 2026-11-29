@@ -5,3 +5,6 @@ dist/
 __pycache__/
 *.spec
 dist-windows/
+installer-out/
+dist-portable/
+build-portable/

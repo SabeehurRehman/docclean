@@ -4,24 +4,29 @@ Windows desktop app that takes raw photos of documents, removes the background
 (desk, hands, table), straightens the page, and makes the text sharp and readable.
 
 ## Features
-- Add photos by button or drag & drop (files or whole folders)
-- Automatic page/card detection using a built-in AI model (U²-Net, runs offline) with a
-  classic edge-detection fallback – works on busy backgrounds like patterned fabric
-- Perspective correction ("scanner" view)
-- Drag the blue corners to fix the crop by hand; "Use whole image" to skip cropping
-- Shadow / uneven-lighting removal that keeps photos on ID cards intact, sharpening (adjustable), denoising
-- Styles: **Enhanced color**, **Grayscale**, **Black & white** (best for text), **Original**
-- Rotate pages; save one page, all pages as PNG, or all pages as one PDF
+- **Removes the background** – finds the page or card with a built-in AI model (U²-Net, runs
+  offline), even on busy backgrounds like patterned fabric, and crops it out
+- **Straightens, de-shadows and sharpens** – keeps photos on ID cards intact
+- **Styles**: Color, Gray, Black & white, Original – with adjustable sharpness
+- **Before / after slider** to compare the original photo with the result
+- **ID card sheet** – front and back of a card on one printable A4 page (real size or 2×)
+- **Automatic rotation** of sideways photos, plus rotate one or all pages
+- Save one page, all pages as PNG, or everything as one PDF
+- **Light and dark themes** that follow your Windows setting
+- Drag & drop files or whole folders; remembers your settings
 
 ## Download
 
-**[⬇ Download DocClean.exe for Windows](https://github.com/SabeehurRehman/docclean/releases/latest/download/DocClean.exe)**
-(Windows 10/11, 64-bit, ~110 MB, no installation needed)
+**[⬇ Download the installer – DocClean-Setup.exe](https://github.com/SabeehurRehman/docclean/releases/latest/download/DocClean-Setup.exe)** (recommended)
+Start-menu shortcut, optional desktop icon, uninstaller, fast start-up. No admin rights needed.
 
-All versions: [Releases page](https://github.com/SabeehurRehman/docclean/releases)
+**[⬇ Portable version – DocClean.exe](https://github.com/SabeehurRehman/docclean/releases/latest/download/DocClean.exe)**
+Single file, nothing to install – starts a little slower.
+
+Windows 10/11, 64-bit. All versions: [Releases page](https://github.com/SabeehurRehman/docclean/releases)
 
 First launch: if Windows shows *"Windows protected your PC"*, click **More info → Run anyway**
-(the app isn't code-signed). It takes a few seconds to start the first time.
+(the app isn't code-signed yet).
 
 Your photos never leave your computer – all processing, including the AI page
 detection, runs offline.
@@ -30,14 +35,15 @@ detection, runs offline.
 1. Click **Add images** (or drag photos/folders onto the window).
 2. Check each page – drag the blue corners if the crop needs adjusting.
 3. Pick a **Style** and **Sharpness**, rotate if needed.
-4. **Save page**, **Save all** (PNG files) or **Save all as PDF**.
+4. **Save all as PDF**, **ID card sheet (A4)**, **Save this page** or **Save all as images**.
 
 ## Build it yourself
 
 **Option A – build on any Windows PC**
 1. Install Python 3.12 from python.org (tick *Add python.exe to PATH*).
 2. Copy this folder to the PC and double-click `build_windows.bat`.
-3. The app appears at `dist\DocClean.exe` – copy it anywhere and run it.
+3. The app folder appears at `dist\DocClean\`. If [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+   is installed, the script also builds `installer-out\DocClean-Setup.exe`.
 
 **Option B – GitHub Actions**
 Every push builds and self-tests `DocClean.exe`; pushing a tag like `v1.0.1` also

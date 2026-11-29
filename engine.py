@@ -52,6 +52,7 @@ def save_image(path: str, img: np.ndarray) -> None:
 
 
 def save_pdf(path: str, images: list[np.ndarray], dpi: int = 200) -> None:
+    """Multi-page PDF. `dpi` sets the printed size of each page."""
     from PIL import Image
     pages = []
     for im in images:
@@ -601,3 +602,52 @@ def process(img: np.ndarray, corners: np.ndarray | None, mode: str,
     if rotation % 360 in rot:
         out = cv2.rotate(out, rot[rotation % 360])
     return out
+
+
+# ---------------------------------------------------------------- ID card sheet
+A4_MM = (210.0, 297.0)
+CARD_MM = (85.6, 53.98)  # ISO/IEC 7810 ID-1 (CNIC, bank cards, driving licences)
+
+
+def _rounded_card(img: np.ndarray, w: int, h: int, radius: int) -> np.ndarray:
+    """Resize to exactly w x h and whiten the four rounded corners."""
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    if img.shape[0] > img.shape[1]:  # cards are landscape
+        img = cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    card = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA if img.shape[1] > w else cv2.INTER_CUBIC)
+    if radius > 1:
+        mask = np.zeros((h, w), np.uint8)
+        cv2.rectangle(mask, (radius, 0), (w - 1 - radius, h - 1), 255, -1)
+        cv2.rectangle(mask, (0, radius), (w - 1, h - 1 - radius), 255, -1)
+        for cx, cy in ((radius, radius), (w - 1 - radius, radius), (radius, h - 1 - radius), (w - 1 - radius, h - 1 - radius)):
+            cv2.circle(mask, (cx, cy), radius, 255, -1, cv2.LINE_AA)
+        alpha = (mask.astype(np.float32) / 255)[..., None]
+        card = (card * alpha + 255 * (1 - alpha)).astype(np.uint8)
+    return card
+
+
+def make_id_sheet(front: np.ndarray, back: np.ndarray | None = None,
+                  dpi: int = 300, scale: float = 1.0) -> np.ndarray:
+    """Front (and back) of an ID card laid out on one A4 page, ready to print.
+
+    scale=1 prints at the card's real size (85.6 x 54 mm); scale=2 doubles it
+    for easier reading. Save the result with save_pdf(..., dpi=dpi) so the
+    printed size is correct."""
+    px = lambda mm: int(round(mm / 25.4 * dpi))
+    page_w, page_h = px(A4_MM[0]), px(A4_MM[1])
+    sheet = np.full((page_h, page_w, 3), 255, np.uint8)
+    cw, ch = px(CARD_MM[0] * scale), px(CARD_MM[1] * scale)
+    radius = px(3.18 * scale)
+    cards = [c for c in (front, back) if c is not None]
+    gap = px(15)
+    total_h = len(cards) * ch + (len(cards) - 1) * gap
+    top = max(px(20), (page_h - total_h) // 3)  # sit in the upper part of the page
+    x = (page_w - cw) // 2
+    guide = (205, 205, 205)
+    for i, c in enumerate(cards):
+        y = top + i * (ch + gap)
+        sheet[y:y + ch, x:x + cw] = _rounded_card(c, cw, ch, radius)
+        # light cut guide around each card
+        cv2.rectangle(sheet, (x - 2, y - 2), (x + cw + 1, y + ch + 1), guide, 1, cv2.LINE_AA)
+    return sheet
