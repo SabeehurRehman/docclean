@@ -105,13 +105,15 @@ jobs:
 
           Windows 10/11, 64-bit. If Windows shows *"Windows protected your PC"*, click **More info → Run anyway** (the app is not code-signed yet).
 
-          ## What's new in 1.1
-          - Brand-new look with light and dark themes (follows your Windows setting)
-          - Welcome screen with drag & drop
-          - Before / after slider to compare the original photo with the result
-          - ID card sheet: front and back of a card on one printable A4 page (real size or 2×)
-          - Installer with Start-menu shortcut and much faster start-up
-          - Remembers your style, sharpness, last folder and window size
+          ## What's new in 1.2
+          - Much faster: cleaning a page takes about 0.2 s (was several seconds); saving 4 pages takes under half a second
+          - The window no longer freezes – photos are opened and pages are saved in the background, on all CPU cores
+          - Save is instant: the full-quality version is prepared while you look at the preview
+          - Choose where to save: "Save to" folder with Change / Open, or tick "Ask where to save each time"
+          - Pick PNG, JPG or PDF; existing files are never overwritten; "Show in folder" after saving
+
+          ## Also in 1.1
+          - Light and dark themes, welcome screen, before / after slider, ID card A4 sheet, installer
           NOTES
           gh release create "${{ github.ref_name }}" out/installer-out/DocClean-Setup.exe out/dist-portable/DocClean.exe \
             --repo "${{ github.repository }}" --title "DocClean ${{ github.ref_name }}" --notes-file notes.md
