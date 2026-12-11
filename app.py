@@ -3,17 +3,21 @@ documents and makes them sharp and readable."""
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+import threading
+import time
 import traceback
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import cv2
 import numpy as np
-from PySide6.QtCore import (QObject, QPointF, QRectF, QRunnable, QSettings, QSize, Qt, QThreadPool,
-                            QTimer, QUrl, Signal)
+from PySide6.QtCore import (QObject, QPointF, QRectF, QRunnable, QSettings, QSize, QStandardPaths, Qt,
+                            QThreadPool, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence,
                            QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QComboBox, QDialog, QFileDialog, QFrame, QGraphicsEllipseItem,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGraphicsEllipseItem,
     QGraphicsPixmapItem, QGraphicsPolygonItem, QGraphicsScene, QGraphicsView, QGridLayout, QHBoxLayout,
     QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressDialog, QPushButton,
     QScrollArea, QSizePolicy, QSlider, QSplitter, QStackedWidget, QStatusBar, QToolButton, QVBoxLayout,
@@ -24,7 +28,7 @@ import engine
 import ui_theme
 
 APP_NAME = "DocClean"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 REPO_URL = "https://github.com/SabeehurRehman/docclean"
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 PREVIEW_MAX = 1400
@@ -57,7 +61,45 @@ def render_page(page, mode, sharp, max_side=None, rotation=None):
         if f < 1:
             img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
             corners = corners * f
-    return engine.process(img, corners, mode, sharp, page.rotation if rotation is None else rotation)
+    return engine.process(img, corners, mode, sharp, page.rotation if rotation is None else rotation,
+                          upscale=not max_side)
+
+
+def run_in_background(parent, func, items, label, title=APP_NAME):
+    """Run func(item) for every item on all CPU cores while the window stays
+    responsive, with a progress dialog. Returns the results in order
+    (None where it failed or was cancelled) and a list of error messages."""
+    items = list(items)
+    if not items:
+        return [], []
+    workers = max(1, min(len(items), (os.cpu_count() or 2)))
+    results, errors = [None] * len(items), []
+    dlg = QProgressDialog(label, "Cancel", 0, len(items), parent)
+    dlg.setWindowTitle(title)
+    dlg.setWindowModality(Qt.WindowModal)
+    dlg.setMinimumDuration(400)
+    dlg.setMinimumWidth(380)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = {ex.submit(func, it): i for i, it in enumerate(items)}
+        pending = set(futures)
+        done_count = 0
+        while pending:
+            finished, pending = wait(pending, timeout=0.03, return_when=FIRST_COMPLETED)
+            for fu in finished:
+                i = futures[fu]
+                try:
+                    results[i] = fu.result()
+                except Exception as e:  # keep going with the other pages
+                    errors.append(f"{getattr(items[i], 'name', items[i])}: {e}")
+                done_count += 1
+            dlg.setValue(done_count)
+            QApplication.processEvents()
+            if dlg.wasCanceled():
+                for fu in pending:
+                    fu.cancel()
+                break
+    dlg.setValue(len(items))
+    return results, errors
 
 
 # ---------------------------------------------------------------- data
@@ -69,12 +111,32 @@ class Page:
         self.corners = None
         self.found = False
         self.rotation = 0
+        self._full = (None, None)  # (settings key, full-resolution result)
+        self._lock = threading.Lock()
 
     @property
     def img(self) -> np.ndarray:
         if self._img is None:
             self._img = engine.load_image(self.path)
         return self._img
+
+    def key(self, mode, sharp):
+        return (mode, round(sharp, 2), self.rotation, np.round(self.corners, 1).tobytes())
+
+    def render_full(self, mode, sharp) -> np.ndarray:
+        """Full-quality result, reused if nothing changed since it was made
+        (it's usually prepared in the background while the user looks at the preview)."""
+        k = self.key(mode, sharp)
+        with self._lock:
+            if self._full[0] == k:
+                return self._full[1]
+        out = engine.process(self.img, self.corners, mode, sharp, self.rotation)
+        with self._lock:
+            self._full = (k, out)
+        return out
+
+    def has_full(self, mode, sharp) -> bool:
+        return self._full[0] == self.key(mode, sharp)
 
     def ensure_corners(self):
         if self.corners is None:
@@ -84,9 +146,18 @@ class Page:
             except Exception:
                 self.rotation = 0
 
+    def thumb_source(self) -> np.ndarray:
+        """Small straightened crop for the page list (safe to make on a worker thread)."""
+        k = (self.rotation, np.round(self.corners, 1).tobytes())
+        cached = getattr(self, "_thumb", None)
+        if cached is None or cached[0] != k:
+            cached = (k, render_page(self, engine.MODES[3], 0, max_side=360))
+            self._thumb = cached
+        return cached[1]
+
     def thumbnail(self, t: dict, size: int = 64) -> QIcon:
         """Straightened crop + a small status badge."""
-        small = render_page(self, engine.MODES[3], 0, max_side=360)
+        small = self.thumb_source()
         h, w = small.shape[:2]
         f = (size - 6) / max(h, w)
         small = cv2.resize(small, (max(1, int(w * f)), max(1, int(h * f))), interpolation=cv2.INTER_AREA)
@@ -142,6 +213,30 @@ class PreviewJob(QRunnable):
             result[0].emit(*result[1])
         except RuntimeError:
             pass  # window/page closed while we were working
+
+
+class PrerenderJob(QRunnable):
+    """Prepares the full-quality version in the background so Save is instant."""
+
+    def __init__(self, page, mode, sharp):
+        super().__init__()
+        self.page, self.mode, self.sharp = page, mode, sharp
+
+    def run(self):
+        try:
+            self.page.render_full(self.mode, self.sharp)
+        except Exception:
+            pass
+
+
+class WarmupJob(QRunnable):
+    """Loads the AI model while the user is still choosing photos."""
+
+    def run(self):
+        try:
+            engine._get_net()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- views
@@ -548,15 +643,13 @@ class IdSheetDialog(QDialog):
 
     def save(self, kind):
         f, b, scale = self._choice()
-        base = os.path.splitext(f.name)[0] + "_id_sheet." + kind
+        name = os.path.splitext(f.name)[0] + "_id_sheet." + kind
         flt = "PDF (*.pdf)" if kind == "pdf" else "PNG (*.png)"
-        path, _ = QFileDialog.getSaveFileName(self, "Save ID card sheet", os.path.join(self.win.last_dir, base), flt)
+        path = self.win.target_path(name, flt, "Save ID card sheet")
         if not path:
             return
-        if not path.lower().endswith("." + kind):
-            path += "." + kind
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
+
+        def build(_):
             front = self.win.render_full(f)
             back = self.win.render_full(b) if b else None
             sheet = engine.make_id_sheet(front, back, dpi=300, scale=scale)
@@ -564,11 +657,11 @@ class IdSheetDialog(QDialog):
                 engine.save_pdf(path, [sheet], dpi=300)
             else:
                 engine.save_image(path, sheet)
-        except Exception as e:
-            QMessageBox.critical(self, APP_NAME, f"Could not save:\n{e}")
+
+        _, errors = run_in_background(self, build, [0], "Building the ID card sheet…")
+        if errors:
+            QMessageBox.critical(self, APP_NAME, "Could not save:\n" + errors[0])
             return
-        finally:
-            QApplication.restoreOverrideCursor()
         self.win.saved(path)
         self.accept()
 
@@ -622,6 +715,20 @@ class MainWindow(QMainWindow):
         style_idx = int(self.settings_store.value("style", 0))
         self.style_group.button(min(max(style_idx, 0), 3)).setChecked(True)
         self.sharp.setValue(int(self.settings_store.value("sharp", 10)))
+        st = self.settings_store
+        self.set_save_dir(st.value("save_dir", self.default_save_dir()))
+        self.fmt.setCurrentIndex(min(2, max(0, int(st.value("fmt", 0)))))
+        self.ask_each.setChecked(str(st.value("ask_each", "false")).lower() == "true")
+        self.fmt.currentIndexChanged.connect(lambda i: self.settings_store.setValue("fmt", i))
+        self.ask_each.toggled.connect(lambda on: self.settings_store.setValue("ask_each", "true" if on else "false"))
+        self.last_saved = None
+        self.btn_show_saved = QPushButton("Show in folder")
+        self.btn_show_saved.setProperty("kind", "ghost")
+        self.btn_show_saved.setCursor(Qt.PointingHandCursor)
+        self.btn_show_saved.clicked.connect(lambda: self.reveal(self.last_saved))
+        self.btn_show_saved.hide()
+        self.statusBar().addPermanentWidget(self.btn_show_saved)
+        self.pool.start(WarmupJob())
         geo = self.settings_store.value("geometry")
         if geo is None or not self.restoreGeometry(geo):
             self.resize(1420, 880)
@@ -848,20 +955,128 @@ class MainWindow(QMainWindow):
 
         lay.addSpacing(4)
         section("Save")
-        self.btn_pdf = self.tool_button("Save all as PDF", "pdf", self.export_pdf,
-                                        "Combine every page into one PDF (Ctrl+P)", kind="primary", icon_color="on_accent")
+        # where files go
+        loc = QFrame()
+        loc.setObjectName("feature")
+        ll = QVBoxLayout(loc)
+        ll.setContentsMargins(10, 8, 10, 10)
+        ll.setSpacing(6)
+        cap = QLabel("Save to")
+        cap.setObjectName("muted")
+        ll.addWidget(cap)
+        self.save_dir_lbl = QLabel()
+        self.save_dir_lbl.setObjectName("featureTitle")
+        self.save_dir_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        ll.addWidget(self.save_dir_lbl)
+        r = QHBoxLayout()
+        r.setSpacing(6)
+        self.btn_change_dir = self.tool_button("Change…", "folder", self.choose_save_dir,
+                                               "Choose the folder where cleaned files are saved")
+        self.btn_open_dir = QPushButton("Open")
+        self.btn_open_dir.setToolTip("Open the save folder")
+        self.btn_open_dir.clicked.connect(lambda: self.reveal(self.save_dir))
+        r.addWidget(self.btn_change_dir, 1)
+        r.addWidget(self.btn_open_dir)
+        ll.addLayout(r)
+        fr = QHBoxLayout()
+        fl = QLabel("Format")
+        fl.setObjectName("muted")
+        fr.addWidget(fl)
+        self.fmt = QComboBox()
+        self.fmt.addItems(["PNG – best quality", "JPG – smaller file", "PDF"])
+        self.fmt.setToolTip("File type for “Save this page” and “Save all pages”")
+        fr.addWidget(self.fmt, 1)
+        ll.addLayout(fr)
+        self.ask_each = QCheckBox("Ask where to save each time")
+        self.ask_each.setToolTip("Show a Save dialog for every save instead of using the folder above")
+        ll.addWidget(self.ask_each)
+        lay.addWidget(loc)
+        lay.addSpacing(2)
+
+        self.btn_page = self.tool_button("Save this page", "download", self.export_current,
+                                         "Save the current page (Ctrl+S)", kind="primary", icon_color="on_accent")
+        self.btn_all = self.tool_button("Save all pages", "folder", self.export_all,
+                                        "Save every page as a separate file (Ctrl+Shift+S)")
+        self.btn_pdf = self.tool_button("Save all as one PDF", "pdf", self.export_pdf,
+                                        "Combine every page into one PDF (Ctrl+P)")
         self.btn_idsheet = self.tool_button("ID card sheet (A4)", "idcard", self.id_sheet,
                                             "Front and back of an ID card on one printable A4 page (Ctrl+I)")
-        self.btn_page = self.tool_button("Save this page", "download", self.export_current,
-                                         "Save the current page as PNG, JPG or PDF (Ctrl+S)")
-        self.btn_all = self.tool_button("Save all as images", "folder", self.export_all,
-                                        "Save every page as PNG into a folder (Ctrl+Shift+S)")
-        for b in (self.btn_pdf, self.btn_idsheet, self.btn_page, self.btn_all):
+        for b in (self.btn_page, self.btn_all, self.btn_pdf, self.btn_idsheet):
             b.setMinimumHeight(36)
             b.setStyleSheet("text-align: left; padding-left: 12px;")
             lay.addWidget(b)
         lay.addStretch()
         return insp
+
+    # ---- save location
+    def default_save_dir(self):
+        base = QStandardPaths.writableLocation(QStandardPaths.PicturesLocation) or os.path.expanduser("~")
+        return os.path.join(base, "DocClean")
+
+    def set_save_dir(self, path):
+        self.save_dir = path
+        self.settings_store.setValue("save_dir", path)
+        shown = path.replace(os.path.expanduser("~"), "~", 1)
+        self.save_dir_lbl.setText(self.save_dir_lbl.fontMetrics().elidedText(shown, Qt.ElideMiddle, 230))
+        self.save_dir_lbl.setToolTip(path)
+
+    def choose_save_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "Where should cleaned files be saved?", self.save_dir)
+        if d:
+            self.set_save_dir(d)
+            self.status(f"Cleaned files will be saved to {d}")
+
+    def ensure_save_dir(self):
+        try:
+            os.makedirs(self.save_dir, exist_ok=True)
+            return True
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"Can't use the save folder:\n{self.save_dir}\n\n{e}\n\nPlease choose another folder.")
+            self.choose_save_dir()
+            return os.path.isdir(self.save_dir)
+
+    @staticmethod
+    def unique_path(folder, name):
+        """folder/name, adding (2), (3)… instead of overwriting an existing file."""
+        base, ext = os.path.splitext(name)
+        path, n = os.path.join(folder, name), 2
+        while os.path.exists(path):
+            path = os.path.join(folder, f"{base} ({n}){ext}")
+            n += 1
+        return path
+
+    def fmt_ext(self):
+        return [".png", ".jpg", ".pdf"][self.fmt.currentIndex()]
+
+    def target_path(self, suggested_name, filters, title="Save"):
+        """Where to write: the save folder, or a dialog if the user wants to choose each time."""
+        if self.ask_each.isChecked():
+            start = os.path.join(self.save_dir if os.path.isdir(self.save_dir) else self.last_dir, suggested_name)
+            path, _ = QFileDialog.getSaveFileName(self, title, start, filters)
+            if path:
+                ext = os.path.splitext(suggested_name)[1]
+                if not os.path.splitext(path)[1]:
+                    path += ext
+                self.set_save_dir(os.path.dirname(path))
+            return path or None
+        if not self.ensure_save_dir():
+            return None
+        return self.unique_path(self.save_dir, suggested_name)
+
+    def reveal(self, path):
+        """Open the folder in Explorer, selecting the file if one is given."""
+        if not path:
+            return
+        if sys.platform == "win32":
+            if os.path.isfile(path):
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            else:
+                os.makedirs(path, exist_ok=True)
+                os.startfile(path)  # noqa: S606 – opens Explorer
+        else:
+            target = path if os.path.isdir(path) else os.path.dirname(path)
+            os.makedirs(target, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(target))
 
     # ---- theme
     def set_theme_mode(self, mode):
@@ -889,8 +1104,11 @@ class MainWindow(QMainWindow):
     def status(self, text):
         self.statusBar().showMessage(text)
 
-    def saved(self, path):
-        self.status(f"Saved  {path}")
+    def saved(self, path, count=1):
+        self.last_saved = path
+        where = os.path.dirname(path) if os.path.isfile(path) else path
+        self.status(f"Saved {count} file(s) to {where}" if count > 1 else f"Saved  {path}")
+        self.btn_show_saved.show()
 
     def current(self) -> Page | None:
         r = self.list.currentRow()
@@ -974,39 +1192,30 @@ class MainWindow(QMainWindow):
             return
         self.last_dir = os.path.dirname(paths[0])
         first_new = len(self.pages)
-        bad = []
-        dlg = None
-        if len(paths) > 2:
-            dlg = self._progress(len(paths), "Finding pages…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            for n, p in enumerate(paths):
-                if dlg:
-                    if dlg.wasCanceled():
-                        break
-                    dlg.setValue(n)
-                    dlg.setLabelText(f"Finding the page in {os.path.basename(p)}…")
-                page = Page(p)
-                try:
-                    page.ensure_corners()
-                except Exception:
-                    bad.append(os.path.basename(p))
-                    continue
-                self.pages.append(page)
-                self.list.addItem(QListWidgetItem())
-                self.refresh_thumb(len(self.pages) - 1)
-                QApplication.processEvents()
-        finally:
-            QApplication.restoreOverrideCursor()
-            if dlg:
-                dlg.setValue(len(paths))
-        if bad:
-            QMessageBox.warning(self, APP_NAME, "Could not open:\n" + "\n".join(bad))
+
+        def prepare(path):  # runs on a worker thread, several photos at once
+            page = Page(path)
+            page.ensure_corners()
+            page.thumb_source()
+            return page
+
+        t0 = time.perf_counter()
+        label = "Finding the page in your photo…" if len(paths) == 1 else f"Finding the pages in {len(paths)} photos…"
+        pages, errors = run_in_background(self, prepare, paths, label)
+        for page in pages:
+            if page is None:
+                continue
+            self.pages.append(page)
+            self.list.addItem(QListWidgetItem())
+            self.refresh_thumb(len(self.pages) - 1)
+        if errors:
+            QMessageBox.warning(self, APP_NAME, "Could not open:\n" + "\n".join(os.path.basename(e) for e in errors))
         self.update_enabled()
         if len(self.pages) > first_new:
             self.list.setCurrentRow(first_new)
-        unsure = sum(1 for p in self.pages[first_new:] if not p.found)
-        msg = f"{len(self.pages)} page(s) loaded"
+        added = self.pages[first_new:]
+        unsure = sum(1 for p in added if not p.found)
+        msg = f"Added {len(added)} photo(s) in {time.perf_counter() - t0:.1f} s"
         if unsure:
             msg += f" – {unsure} need their corners checked (orange badge)"
         self.status(msg)
@@ -1074,6 +1283,12 @@ class MainWindow(QMainWindow):
         self.result.set_image(qa)
         self.compare.set_images(to_qimage(before), qa)
         self.status("Preview ready – drag the slider in “Before / after” to compare")
+        # Get the full-quality version ready now, so Save is instant.
+        page = self.current()
+        if page is not None:
+            mode, sharp = self.settings()
+            if not page.has_full(mode, sharp):
+                self.pool.start(PrerenderJob(page, mode, sharp))
 
     def rotate(self, deg):
         page = self.current()
@@ -1106,91 +1321,89 @@ class MainWindow(QMainWindow):
     # ---- export
     def render_full(self, page):
         mode, sharp = self.settings()
-        return engine.process(page.img, page.corners, mode, sharp, page.rotation)
-
-    def _progress(self, n, label):
-        dlg = QProgressDialog(label, "Cancel", 0, n, self)
-        dlg.setWindowTitle(APP_NAME)
-        dlg.setWindowModality(Qt.WindowModal)
-        dlg.setMinimumDuration(300)
-        dlg.setMinimumWidth(380)
-        return dlg
+        return page.render_full(mode, sharp)
 
     def id_sheet(self):
         if not self.pages:
             return
         IdSheetDialog(self).exec()
 
+    @staticmethod
+    def write(path, img):
+        if path.lower().endswith(".pdf"):
+            engine.save_pdf(path, [img])
+        else:
+            engine.save_image(path, img)
+
     def export_current(self):
         page = self.current()
         if not page:
             return
-        base = os.path.splitext(page.name)[0] + "_clean"
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save page", os.path.join(self.last_dir, base + ".png"),
-            "PNG (*.png);;JPEG (*.jpg);;PDF (*.pdf)")
+        ext = self.fmt_ext()
+        flt = {".png": "PNG (*.png)", ".jpg": "JPEG (*.jpg)", ".pdf": "PDF (*.pdf)"}[ext]
+        path = self.target_path(os.path.splitext(page.name)[0] + "_clean" + ext, flt, "Save page")
         if not path:
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            out = self.render_full(page)
-            if path.lower().endswith(".pdf"):
-                engine.save_pdf(path, [out])
-            else:
-                if not path.lower().endswith((".png", ".jpg", ".jpeg")):
-                    path += ".png"
-                engine.save_image(path, out)
-        except Exception as e:
-            QMessageBox.critical(self, APP_NAME, f"Could not save:\n{e}")
+        t0 = time.perf_counter()
+        _, errors = run_in_background(self, lambda p: self.write(path, self.render_full(p)), [page], "Saving…")
+        if errors:
+            QMessageBox.critical(self, APP_NAME, "Could not save:\n" + errors[0])
             return
-        finally:
-            QApplication.restoreOverrideCursor()
         self.saved(path)
+        self.status(f"Saved in {time.perf_counter() - t0:.1f} s  →  {path}")
 
     def export_all(self):
         if not self.pages:
             return
-        folder = QFileDialog.getExistingDirectory(self, "Choose a folder for the cleaned images", self.last_dir)
-        if not folder:
+        if self.ask_each.isChecked():
+            folder = QFileDialog.getExistingDirectory(self, "Choose a folder for the cleaned pages", self.save_dir)
+            if not folder:
+                return
+            self.set_save_dir(folder)
+        elif not self.ensure_save_dir():
             return
-        dlg = self._progress(len(self.pages), "Cleaning pages…")
-        done = 0
-        for i, page in enumerate(self.pages):
-            if dlg.wasCanceled():
-                break
-            dlg.setValue(i)
-            dlg.setLabelText(f"Cleaning {page.name}…")
-            QApplication.processEvents()
-            out = self.render_full(page)
-            name = os.path.splitext(page.name)[0] + "_clean.png"
-            engine.save_image(os.path.join(folder, name), out)
-            done += 1
-        dlg.setValue(len(self.pages))
-        self.status(f"Saved {done} page(s) to {folder}")
+        folder, ext = self.save_dir, self.fmt_ext()
+        # pick every file name up front so parallel saves never clash
+        taken, jobs = set(), []
+        for page in self.pages:
+            path = self.unique_path(folder, os.path.splitext(page.name)[0] + "_clean" + ext)
+            base, e = os.path.splitext(path)
+            n = 2
+            while path in taken:
+                path = f"{base} ({n}){e}"
+                n += 1
+            taken.add(path)
+            jobs.append((page, path))
+        t0 = time.perf_counter()
+        results, errors = run_in_background(
+            self, lambda job: (self.write(job[1], self.render_full(job[0])), job[1])[1], jobs,
+            f"Cleaning and saving {len(jobs)} pages…")
+        saved = [r for r in results if r]
+        if errors:
+            QMessageBox.warning(self, APP_NAME, "Some pages could not be saved:\n" + "\n".join(errors))
+        if saved:
+            self.saved(saved[0], len(saved))
+            self.status(f"Saved {len(saved)} page(s) in {time.perf_counter() - t0:.1f} s  →  {folder}")
 
     def export_pdf(self):
         if not self.pages:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save PDF", os.path.join(self.last_dir, "documents.pdf"), "PDF (*.pdf)")
+        path = self.target_path("documents.pdf", "PDF (*.pdf)", "Save PDF")
         if not path:
             return
-        if not path.lower().endswith(".pdf"):
-            path += ".pdf"
-        dlg = self._progress(len(self.pages) + 1, "Building PDF…")
-        outs = []
-        for i, page in enumerate(self.pages):
-            if dlg.wasCanceled():
-                return
-            dlg.setValue(i)
-            dlg.setLabelText(f"Cleaning {page.name}…")
-            QApplication.processEvents()
-            outs.append(self.render_full(page))
-        dlg.setLabelText("Writing PDF…")
-        QApplication.processEvents()
-        engine.save_pdf(path, outs)
-        dlg.setValue(len(self.pages) + 1)
+        t0 = time.perf_counter()
+        outs, errors = run_in_background(self, self.render_full, self.pages,
+                                         f"Cleaning {len(self.pages)} pages for the PDF…")
+        if errors or any(o is None for o in outs):
+            if errors:
+                QMessageBox.warning(self, APP_NAME, "Could not build the PDF:\n" + "\n".join(errors))
+            return
+        _, errors = run_in_background(self, lambda _: engine.save_pdf(path, outs), [0], "Writing PDF…")
+        if errors:
+            QMessageBox.critical(self, APP_NAME, "Could not save:\n" + errors[0])
+            return
         self.saved(path)
-
+        self.status(f"Saved {len(outs)}-page PDF in {time.perf_counter() - t0:.1f} s  →  {path}")
 
 def selftest(out_dir: str) -> int:
     """Headless check used by the Windows build: model loads, a synthetic
@@ -1222,11 +1435,45 @@ def selftest(out_dir: str) -> int:
         sheet = engine.make_id_sheet(outs[0], outs[1], dpi=300)
         assert sheet.shape[:2] == (3508, 2480), f"ID sheet size {sheet.shape}"
         engine.save_pdf(os.path.join(out_dir, "selftest_idsheet.pdf"), [sheet], dpi=300)
+        # speed of the cleanup itself (full quality, every style)
+        for m in engine.MODES[:3]:
+            t0 = time.perf_counter()
+            for _ in range(3):
+                engine.process(bg, corners, m)
+            log.write(f"process[{m}] {(time.perf_counter() - t0) / 3:.3f}s per page\n")
+
         app = QApplication.instance() or QApplication(sys.argv[:1])
         w = MainWindow()
+        w.settings_store = QSettings(os.path.join(out_dir, "settings.ini"), QSettings.IniFormat)  # don't touch user prefs
         for mode in ("light", "dark", "system"):
             w.theme_mode = mode
             w.apply_theme()
+        # real add + save flow, saving into out_dir without dialogs
+        photos = []
+        for i in range(4):
+            p = os.path.join(out_dir, f"photo{i}.jpg")
+            engine.save_image(p, bg)
+            photos.append(p)
+        t0 = time.perf_counter()
+        w.add_paths(photos)
+        log.write(f"add 4 photos {time.perf_counter() - t0:.2f}s\n")
+        assert len(w.pages) == 4 and all(p.found for p in w.pages), "photos not added"
+        w.ask_each.setChecked(False)
+        w.set_save_dir(os.path.join(out_dir, "saved"))
+        for idx, label in ((0, "png"), (1, "jpg")):
+            w.fmt.setCurrentIndex(idx)
+            t0 = time.perf_counter()
+            w.export_current()
+            log.write(f"save page as {label} {time.perf_counter() - t0:.2f}s\n")
+        t0 = time.perf_counter()
+        w.export_all()
+        log.write(f"save all 4 pages {time.perf_counter() - t0:.2f}s\n")
+        t0 = time.perf_counter()
+        w.export_pdf()
+        log.write(f"save 4-page PDF {time.perf_counter() - t0:.2f}s\n")
+        files = sorted(os.listdir(os.path.join(out_dir, "saved")))
+        log.write(f"saved files: {files}\n")
+        assert "documents.pdf" in files and len(files) >= 7, "saving failed"
         w.compare.set_images(to_qimage(outs[3]), to_qimage(outs[0]))
         w.resize(1300, 820)
         w.grab().save(os.path.join(out_dir, "selftest_window.png"))

@@ -144,6 +144,7 @@ QToolButton::menu-indicator, QPushButton::menu-indicator {{ image: none; width: 
 QComboBox {{ background: {t['surface2']}; border: 1px solid {t['border']}; border-radius: 8px;
     padding: 6px 10px; }}
 QComboBox:hover {{ border-color: {t['accent']}; }}
+QComboBox::drop-down {{ border: none; width: 22px; subcontrol-origin: padding; subcontrol-position: center right; }}
 QComboBox QAbstractItemView {{ background: {t['surface']}; border: 1px solid {t['border']};
     selection-background-color: {t['accent_soft']}; selection-color: {t['text']}; outline: 0; }}
 QSlider::groove:horizontal {{ height: 4px; background: {t['surface2']}; border-radius: 2px; }}

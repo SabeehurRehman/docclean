@@ -11,7 +11,9 @@ Windows desktop app that takes raw photos of documents, removes the background
 - **Before / after slider** to compare the original photo with the result
 - **ID card sheet** – front and back of a card on one printable A4 page (real size or 2×)
 - **Automatic rotation** of sideways photos, plus rotate one or all pages
-- Save one page, all pages as PNG, or everything as one PDF
+- Save one page, all pages (PNG, JPG or PDF), or everything as one PDF – to a folder you choose,
+  or pick a location every time; never overwrites existing files
+- Fast: about 0.1–0.3 s per page, work runs in the background so the window never freezes
 - **Light and dark themes** that follow your Windows setting
 - Drag & drop files or whole folders; remembers your settings
 
@@ -35,7 +37,9 @@ detection, runs offline.
 1. Click **Add images** (or drag photos/folders onto the window).
 2. Check each page – drag the blue corners if the crop needs adjusting.
 3. Pick a **Style** and **Sharpness**, rotate if needed.
-4. **Save all as PDF**, **ID card sheet (A4)**, **Save this page** or **Save all as images**.
+4. Check **Save to** (default: *Pictures\\DocClean* – click **Change…** to pick another folder, or tick
+   **Ask where to save each time**), choose PNG/JPG/PDF, then **Save this page**, **Save all pages**,
+   **Save all as one PDF** or **ID card sheet (A4)**. Click **Show in folder** to open the result.
 
 ## Build it yourself
 

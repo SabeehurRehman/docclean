@@ -498,12 +498,21 @@ def _levels(img: np.ndarray, black: int = 30, white: int = 235) -> np.ndarray:
     return cv2.LUT(img, lut)
 
 
-def enhance(img: np.ndarray, mode: str, sharpness: float = 1.0) -> np.ndarray:
-    """sharpness: 0 (none) .. 2 (strong)."""
+def _denoise(img: np.ndarray) -> np.ndarray:
+    """Remove camera noise while keeping text edges crisp.
+
+    An edge-preserving bilateral filter: visually on par with non-local means
+    for documents but ~100-200x faster (milliseconds instead of seconds)."""
+    return cv2.bilateralFilter(img, 7, 40, 7)
+
+
+def enhance(img: np.ndarray, mode: str, sharpness: float = 1.0, upscale: bool = True) -> np.ndarray:
+    """sharpness: 0 (none) .. 2 (strong). upscale=False for quick screen previews."""
     if mode == MODES[3]:
         return img
-    img = _upscale_if_small(img)
-    img = cv2.fastNlMeansDenoisingColored(img, None, 3, 3, 7, 21) if max(img.shape[:2]) < 2600 else img
+    if upscale:
+        img = _upscale_if_small(img)
+    img = _denoise(img)
 
     if mode == MODES[0]:  # Enhanced color
         paper = _paper_mask(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
@@ -588,7 +597,7 @@ def suggest_rotation(img: np.ndarray, corners: np.ndarray) -> int:
 
 
 def process(img: np.ndarray, corners: np.ndarray | None, mode: str,
-            sharpness: float = 1.0, rotation: int = 0) -> np.ndarray:
+            sharpness: float = 1.0, rotation: int = 0, upscale: bool = True) -> np.ndarray:
     if corners is None:
         corners, _ = detect_document(img)
     flat = warp(img, corners)
@@ -597,7 +606,7 @@ def process(img: np.ndarray, corners: np.ndarray | None, mode: str,
     m = max(2, int(0.006 * min(h, w)))
     if h > 4 * m and w > 4 * m:
         flat = flat[m:h - m, m:w - m]
-    out = enhance(flat, mode, sharpness)
+    out = enhance(flat, mode, sharpness, upscale)
     rot = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
     if rotation % 360 in rot:
         out = cv2.rotate(out, rot[rotation % 360])
